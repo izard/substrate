@@ -143,6 +143,7 @@ func TestSetupActorNetworkFinalState(t *testing.T) {
 		if host.Attrs().Flags&1 == 0 { // net.FlagUp
 			t.Errorf("host veth %q is not up", HostVethName)
 		}
+		requireSingleQueue(t, host)
 
 		// The actor interface must exist ONLY in the interior netns. A peer left
 		// in the pod netns would mean the pair was built the old way, and worse,
@@ -162,6 +163,7 @@ func TestSetupActorNetworkFinalState(t *testing.T) {
 			if actor.Attrs().Flags&1 == 0 {
 				t.Errorf("actor veth %q is not up", ActorVethName)
 			}
+			requireSingleQueue(t, actor)
 
 			if lo := linkByName(t, "lo"); lo == nil {
 				t.Error("interior netns has no loopback")
@@ -196,6 +198,16 @@ func TestSetupActorNetworkFinalState(t *testing.T) {
 			t.Fatalf("inspecting interior netns: %v", err)
 		}
 	})
+}
+
+// requireSingleQueue checks that a veth end was created with one TX and one RX
+// queue rather than the kernel's default of one per possible CPU.
+func requireSingleQueue(t *testing.T, link netlink.Link) {
+	t.Helper()
+	a := link.Attrs()
+	if a.NumTxQueues != 1 || a.NumRxQueues != 1 {
+		t.Errorf("veth %q has %d TX / %d RX queues, want 1 / 1", a.Name, a.NumTxQueues, a.NumRxQueues)
+	}
 }
 
 // TestSetupActorNetworkIsRepeatable covers the activation cycle a reused worker

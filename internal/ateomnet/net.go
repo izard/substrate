@@ -509,9 +509,17 @@ func SetupActorNetwork(ctx context.Context, cfg NetworkConfig) (retErr error) {
 	// RTNL lock, which is ~18ms vs ~3ms for all of SetupActorNetwork, on the
 	// resume path. Naming the peer here is safe because its name is resolved in
 	// its own netns, so it never collides with the pod's eth0.
+	//
+	// One TX and one RX queue per end (netlink applies them to the peer too).
+	// Without them the kernel allocates num_possible_cpus() queues per end,
+	// registers sysfs objects for each, and then shrinks to one real queue with
+	// an expedited RCU wait, all under RTNL. On a many-CPU node that makes every
+	// pair creation several times slower and serializes concurrent resumes.
 	veth := &netlink.Veth{
 		LinkAttrs: netlink.LinkAttrs{
-			Name: HostVethName,
+			Name:        HostVethName,
+			NumTxQueues: 1,
+			NumRxQueues: 1,
 		},
 		PeerName: ActorVethName,
 		// netlink.NsFd, not netns.NsHandle: only the netlink type is recognized
