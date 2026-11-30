@@ -30,7 +30,6 @@ import (
 	"go.ate.dev/substrate/internal/ocispec"
 	"go.ate.dev/substrate/internal/proto/ateworkerpb"
 	"go.ate.dev/substrate/internal/snapshotcache"
-	"golang.org/x/sys/unix"
 )
 
 const testActorUID = "0b5f3c1e-7a2d-4e8f-9c61-2d4a8b7e5f10"
@@ -40,6 +39,8 @@ type ckptFixture struct {
 	actorDirs  *ateworkerpb.ActorDirs
 }
 
+// newCkptFixture makes a sandbox leaf holding the sentry with the limits runsc
+// gives it: memory.max at the actor's limit and no memory.high.
 func newCkptFixture(t *testing.T, sandboxPID string) ckptFixture {
 	t.Helper()
 	actorRoot := t.TempDir()
@@ -54,6 +55,8 @@ func newCkptFixture(t *testing.T, sandboxPID string) ckptFixture {
 	mustMkdir(t, f.leaf)
 	mustWrite(t, filepath.Join(f.leaf, "cgroup.procs"), "100\n"+sandboxPID+"\n")
 	mustWrite(t, filepath.Join(f.leaf, "memory.max"), "805306368\n")
+	mustWrite(t, filepath.Join(f.leaf, "memory.high"), "max\n")
+	mustWrite(t, filepath.Join(f.leaf, "memory.current"), "209715200\n")
 	mustWrite(t, filepath.Join(f.leaf, "cpu.max"), "200000 100000\n")
 
 	if sandboxPID != "" {
@@ -61,23 +64,32 @@ func newCkptFixture(t *testing.T, sandboxPID string) ckptFixture {
 		mustMkdir(t, filepath.Dir(pidFile))
 		mustWrite(t, pidFile, sandboxPID+"\n")
 	}
-
-	origMovePID := movePID
-	t.Cleanup(func() { movePID = origMovePID })
-	movePID = func(dir string, pid int) error {
-		if err := writeCgroupPID(dir, pid); err != nil {
-			return err
-		}
-		// Emulate cgroup2 migration out of the sibling checkpoint cgroup so rmdir
-		// succeeds once the sentry moves back into its sandbox leaf.
-		ckptDir := checkpointCgroupDir(f.root, testActorUID)
-		if dir != ckptDir {
-			_ = os.Remove(filepath.Join(ckptDir, "cgroup.procs"))
-			_ = os.Remove(filepath.Join(ckptDir, "cpu.max"))
-		}
-		return nil
-	}
 	return f
+}
+
+// limits returns the leaf's memory.max and memory.high.
+func (f ckptFixture) limits(t *testing.T) (memMax, memHigh string) {
+	t.Helper()
+	return strings.TrimSpace(mustRead(t, filepath.Join(f.leaf, "memory.max"))),
+		strings.TrimSpace(mustRead(t, filepath.Join(f.leaf, "memory.high")))
+}
+
+func (f ckptFixture) wantLimits(t *testing.T, wantMax, wantHigh string) {
+	t.Helper()
+	if gotMax, gotHigh := f.limits(t); gotMax != wantMax || gotHigh != wantHigh {
+		t.Errorf("sandbox leaf memory.max, memory.high = %q, %q; want %q, %q", gotMax, gotHigh, wantMax, wantHigh)
+	}
+}
+
+// makeReadOnly makes writes to path fail, which needs a non-root user.
+func makeReadOnly(t *testing.T, path string) {
+	t.Helper()
+	if os.Geteuid() == 0 {
+		t.Skip("root can write read-only files")
+	}
+	if err := os.Chmod(path, 0o444); err != nil {
+		t.Fatal(err)
+	}
 }
 
 func mustMkdir(t *testing.T, dir string) {
@@ -103,32 +115,78 @@ func mustRead(t *testing.T, path string) string {
 	return string(b)
 }
 
-func TestIsolateCheckpointCacheMovesOnlyTheSentry(t *testing.T) {
+func TestIsolateCheckpointCacheLiftsLeafLimits(t *testing.T) {
 	f := newCkptFixture(t, "101")
 
 	c, err := isolateCheckpointCache(f.root, f.actorDirs, testActorUID, 0)
 	if err != nil {
 		t.Fatalf("isolateCheckpointCache: %v", err)
 	}
-	dir := checkpointCgroupDir(f.root, testActorUID)
-	if got := mustRead(t, filepath.Join(dir, "cgroup.procs")); got != "101" {
-		t.Errorf("checkpoint cgroup.procs = %q, want the sentry's PID 101", got)
+	f.wantLimits(t, "max", "max")
+	// The sentry stays in its leaf, under its cpu.max, and no other cgroup is
+	// made for it.
+	if got := mustRead(t, filepath.Join(f.leaf, "cgroup.procs")); got != "100\n101\n" {
+		t.Errorf("sandbox leaf cgroup.procs = %q, want unchanged", got)
 	}
-	if got := mustRead(t, filepath.Join(dir, "cpu.max")); got != "200000 100000\n" {
-		t.Errorf("checkpoint cpu.max = %q, want \"200000 100000\\n\"", got)
+	if got := mustRead(t, filepath.Join(f.leaf, "cpu.max")); got != "200000 100000\n" {
+		t.Errorf("sandbox leaf cpu.max = %q, want unchanged", got)
 	}
-	if _, err := os.Stat(filepath.Join(dir, "memory.max")); !os.IsNotExist(err) {
-		t.Errorf("checkpoint memory.max should not be set, stat err = %v", err)
+	if entries, err := os.ReadDir(f.root); err != nil || len(entries) != 1 {
+		t.Errorf("cgroup root holds %v, %v; want only the sandbox leaf", entries, err)
+	}
+	if !c.sentryRunning() {
+		t.Error("sentryRunning() = false, want true")
 	}
 
 	if err := c.restore(); err != nil {
 		t.Fatalf("restore: %v", err)
 	}
-	if got := mustRead(t, filepath.Join(f.leaf, "cgroup.procs")); got != "101" {
-		t.Errorf("sandbox leaf cgroup.procs after restore = %q, want 101", got)
+	f.wantLimits(t, "805306368", "max")
+}
+
+func TestIsolateCheckpointCacheLimitsTheCache(t *testing.T) {
+	// A throttled sandbox leaf (see swapMemoryMaxForHigh) has its limit in
+	// memory.high.
+	f := newCkptFixture(t, "101")
+	mustWrite(t, filepath.Join(f.leaf, "memory.max"), "max\n")
+	mustWrite(t, filepath.Join(f.leaf, "memory.high"), "805306368\n")
+
+	c, err := isolateCheckpointCache(f.root, f.actorDirs, testActorUID, 64<<20)
+	if err != nil {
+		t.Fatalf("isolateCheckpointCache: %v", err)
 	}
-	if err := c.remove(); err != nil {
-		t.Fatalf("remove: %v", err)
+	// memory.current (200 MiB) plus the 64 MiB the cache may use.
+	f.wantLimits(t, "max", strconv.Itoa(264<<20))
+	if err := c.restore(); err != nil {
+		t.Fatalf("restore: %v", err)
+	}
+	f.wantLimits(t, "max", "805306368")
+
+	if _, err := isolateCheckpointCache(f.root, f.actorDirs, testActorUID, 0); err != nil {
+		t.Fatalf("isolateCheckpointCache: %v", err)
+	}
+	f.wantLimits(t, "max", "max")
+}
+
+func TestIsolateCheckpointCacheWithoutMemoryController(t *testing.T) {
+	f := newCkptFixture(t, "101")
+	for _, name := range []string{"memory.max", "memory.high", "memory.current"} {
+		if err := os.Remove(filepath.Join(f.leaf, name)); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	c, err := isolateCheckpointCache(f.root, f.actorDirs, testActorUID, 64<<20)
+	if err != nil {
+		t.Fatalf("isolateCheckpointCache: %v", err)
+	}
+	if err := c.restore(); err != nil {
+		t.Errorf("restore: %v", err)
+	}
+	for _, name := range []string{"memory.max", "memory.high"} {
+		if _, err := os.Stat(filepath.Join(f.leaf, name)); !os.IsNotExist(err) {
+			t.Errorf("%s created in a leaf without the memory controller: stat err = %v", name, err)
+		}
 	}
 }
 
@@ -138,9 +196,7 @@ func TestIsolateCheckpointCacheWithoutPIDFile(t *testing.T) {
 	if _, err := isolateCheckpointCache(f.root, f.actorDirs, testActorUID, 0); err == nil {
 		t.Fatal("isolateCheckpointCache succeeded with no sandbox pid file")
 	}
-	if _, err := os.Stat(checkpointCgroupDir(f.root, testActorUID)); !os.IsNotExist(err) {
-		t.Errorf("checkpoint cgroup left behind: stat err = %v", err)
-	}
+	f.wantLimits(t, "805306368", "max")
 }
 
 func TestIsolateCheckpointCacheRejectsPIDOutsideSandboxLeaf(t *testing.T) {
@@ -150,12 +206,22 @@ func TestIsolateCheckpointCacheRejectsPIDOutsideSandboxLeaf(t *testing.T) {
 	if _, err := isolateCheckpointCache(f.root, f.actorDirs, testActorUID, 0); err == nil {
 		t.Fatal("isolateCheckpointCache succeeded with the pid outside the sandbox leaf")
 	}
-	if _, err := os.Stat(checkpointCgroupDir(f.root, testActorUID)); !os.IsNotExist(err) {
-		t.Errorf("checkpoint cgroup created for a reused pid: stat err = %v", err)
+	f.wantLimits(t, "805306368", "max")
+}
+
+func TestIsolateCheckpointCacheRollsBackOnFailure(t *testing.T) {
+	f := newCkptFixture(t, "101")
+	mustWrite(t, filepath.Join(f.leaf, "memory.max"), "max\n")
+	mustWrite(t, filepath.Join(f.leaf, "memory.high"), "805306368\n")
+	// memory.high is lifted first; a failure to lift memory.max puts it back
+	// rather than leave the leaf with no limit.
+	memMax := filepath.Join(f.leaf, "memory.max")
+	makeReadOnly(t, memMax)
+
+	if _, err := isolateCheckpointCache(f.root, f.actorDirs, testActorUID, 0); err == nil {
+		t.Fatal("isolateCheckpointCache succeeded with memory.max read-only")
 	}
-	if got := mustRead(t, filepath.Join(f.leaf, "cgroup.procs")); got != "100\n" {
-		t.Errorf("sandbox leaf cgroup.procs = %q, want unchanged \"100\\n\"", got)
-	}
+	f.wantLimits(t, "max", "805306368")
 }
 
 func TestCheckpointCgroupRestoreAfterLeafGone(t *testing.T) {
@@ -164,42 +230,15 @@ func TestCheckpointCgroupRestoreAfterLeafGone(t *testing.T) {
 	if err != nil {
 		t.Fatalf("isolateCheckpointCache: %v", err)
 	}
+	// The leaf goes away with the sentry, so there is nothing to restore.
 	if err := os.RemoveAll(f.leaf); err != nil {
 		t.Fatal(err)
 	}
-	// The sentry is still alive in the checkpoint cgroup with nowhere to go
-	// back to; the caller must terminate it rather than leave it unlimited.
-	if err := c.restore(); !errors.Is(err, os.ErrNotExist) {
-		t.Errorf("restore with the leaf gone = %v, want ErrNotExist", err)
-	}
-	if got := mustRead(t, filepath.Join(c.dir, "cgroup.procs")); got != "101" {
-		t.Errorf("checkpoint cgroup.procs = %q, want the live sentry 101", got)
-	}
-}
-
-func TestCheckpointCgroupRestoreSkipsExitedSentry(t *testing.T) {
-	f := newCkptFixture(t, "101")
-	c, err := isolateCheckpointCache(f.root, f.actorDirs, testActorUID, 0)
-	if err != nil {
-		t.Fatalf("isolateCheckpointCache: %v", err)
-	}
-
-	// If the sentry exited (no longer in ckpt cgroup.procs) and its PID was
-	// recycled elsewhere, restore must not move it into the sandbox leaf.
-	mustWrite(t, filepath.Join(c.dir, "cgroup.procs"), "")
-	mustWrite(t, filepath.Join(f.leaf, "cgroup.procs"), "100\n")
 	if err := c.restore(); err != nil {
-		t.Fatalf("restore with exited sentry: %v", err)
+		t.Errorf("restore with the leaf gone = %v, want nil", err)
 	}
-	if got := mustRead(t, filepath.Join(f.leaf, "cgroup.procs")); got != "100\n" {
-		t.Errorf("sandbox leaf cgroup.procs = %q, want unchanged \"100\\n\"", got)
-	}
-
-	// If the sentry exits between cgroupHasPID and movePID (ESRCH), restore returns nil.
-	mustWrite(t, filepath.Join(c.dir, "cgroup.procs"), "101\n")
-	movePID = func(string, int) error { return unix.ESRCH }
-	if err := c.restore(); err != nil {
-		t.Errorf("restore on ESRCH = %v, want nil", err)
+	if c.sentryRunning() {
+		t.Error("sentryRunning() = true with the leaf gone")
 	}
 }
 
@@ -208,31 +247,27 @@ func TestCheckpointCgroupNilIsNoop(t *testing.T) {
 	if err := c.restore(); err != nil {
 		t.Errorf("nil restore = %v", err)
 	}
-	if err := c.remove(); err != nil {
-		t.Errorf("nil remove = %v", err)
+	if c.sentryRunning() {
+		t.Error("nil sentryRunning() = true")
 	}
 }
 
 func TestCheckpointIsolated(t *testing.T) {
-	t.Run("terminates before removing checkpoint cgroup on success", func(t *testing.T) {
+	t.Run("lifts the limits for the checkpoint and terminates on success", func(t *testing.T) {
 		f := newCkptFixture(t, "101")
-		ckptDir := checkpointCgroupDir(f.root, testActorUID)
 		var terminated bool
 
 		err := checkpointIsolated(
 			context.Background(),
 			f.root, testActorUID, 0, f.actorDirs,
 			func(context.Context) error {
-				if got := mustRead(t, filepath.Join(ckptDir, "cgroup.procs")); got != "101" {
-					t.Errorf("checkpoint cgroup.procs during checkpoint = %q, want 101", got)
-				}
+				f.wantLimits(t, "max", "max")
 				return nil
 			},
 			func() error {
 				terminated = true
-				// Emulate container teardown emptying the checkpoint cgroup so rmdir succeeds.
-				_ = os.Remove(filepath.Join(ckptDir, "cpu.max"))
-				return os.Remove(filepath.Join(ckptDir, "cgroup.procs"))
+				// Emulate runsc delete removing the leaf with the sentry.
+				return os.RemoveAll(f.leaf)
 			},
 		)
 		if err != nil {
@@ -240,24 +275,18 @@ func TestCheckpointIsolated(t *testing.T) {
 		}
 		if !terminated {
 			t.Error("terminate was not called")
-		}
-		if _, err := os.Stat(ckptDir); !os.IsNotExist(err) {
-			t.Errorf("checkpoint cgroup still exists after checkpointIsolated: stat err = %v", err)
 		}
 	})
 
 	t.Run("checkpoints without isolation when the sandbox pid is unknown", func(t *testing.T) {
 		f := newCkptFixture(t, "")
-		ckptDir := checkpointCgroupDir(f.root, testActorUID)
 		var terminated bool
 
 		err := checkpointIsolated(
 			context.Background(),
 			f.root, testActorUID, 0, f.actorDirs,
 			func(context.Context) error {
-				if _, err := os.Stat(ckptDir); !os.IsNotExist(err) {
-					t.Errorf("checkpoint cgroup should not be created without a sandbox pid: %v", err)
-				}
+				f.wantLimits(t, "805306368", "max")
 				return nil
 			},
 			func() error {
@@ -273,9 +302,8 @@ func TestCheckpointIsolated(t *testing.T) {
 		}
 	})
 
-	t.Run("restores sentry and keeps workload alive when checkpoint fails", func(t *testing.T) {
+	t.Run("restores the limits and keeps the workload alive when checkpoint fails", func(t *testing.T) {
 		f := newCkptFixture(t, "101")
-		ckptDir := checkpointCgroupDir(f.root, testActorUID)
 		var terminated bool
 
 		err := checkpointIsolated(
@@ -293,48 +321,37 @@ func TestCheckpointIsolated(t *testing.T) {
 			t.Fatalf("checkpointIsolated err = %v, want checkpoint boom", err)
 		}
 		if terminated {
-			t.Error("terminate called after successful cgroup rollback")
+			t.Error("terminate called after the limits were restored")
 		}
-		if got := mustRead(t, filepath.Join(f.leaf, "cgroup.procs")); got != "101" {
-			t.Errorf("sandbox leaf cgroup.procs = %q, want 101", got)
-		}
-		if _, err := os.Stat(ckptDir); !os.IsNotExist(err) {
-			t.Errorf("checkpoint cgroup left behind: stat err = %v", err)
-		}
+		f.wantLimits(t, "805306368", "max")
 	})
 
-	t.Run("terminates workload if both checkpoint and cgroup restore fail", func(t *testing.T) {
+	t.Run("terminates the workload if both checkpoint and the limits' restore fail", func(t *testing.T) {
 		f := newCkptFixture(t, "101")
-		ckptDir := checkpointCgroupDir(f.root, testActorUID)
 		var terminated bool
 
 		err := checkpointIsolated(
 			context.Background(),
 			f.root, testActorUID, 0, f.actorDirs,
 			func(context.Context) error {
-				movePID = func(string, int) error { return unix.EACCES }
+				makeReadOnly(t, filepath.Join(f.leaf, "memory.max"))
 				return errors.New("checkpoint boom")
 			},
 			func() error {
 				terminated = true
-				_ = os.Remove(filepath.Join(ckptDir, "cpu.max"))
-				return os.Remove(filepath.Join(ckptDir, "cgroup.procs"))
+				return os.RemoveAll(f.leaf)
 			},
 		)
 		if err == nil {
 			t.Fatal("checkpointIsolated succeeded on checkpoint error")
 		}
 		if !terminated {
-			t.Error("terminate was not called when restore failed; sentry would stay in unlimited cgroup")
-		}
-		if _, err := os.Stat(ckptDir); !os.IsNotExist(err) {
-			t.Errorf("checkpoint cgroup left behind: stat err = %v", err)
+			t.Error("terminate was not called when restore failed; the sentry would keep running without its memory.max")
 		}
 	})
 
-	t.Run("terminates workload if checkpoint fails and the sandbox leaf is gone", func(t *testing.T) {
+	t.Run("does not terminate if checkpoint fails after the sandbox exited", func(t *testing.T) {
 		f := newCkptFixture(t, "101")
-		ckptDir := checkpointCgroupDir(f.root, testActorUID)
 		var terminated bool
 
 		err := checkpointIsolated(
@@ -348,69 +365,34 @@ func TestCheckpointIsolated(t *testing.T) {
 			},
 			func() error {
 				terminated = true
-				_ = os.Remove(filepath.Join(ckptDir, "cpu.max"))
-				return os.Remove(filepath.Join(ckptDir, "cgroup.procs"))
+				return nil
 			},
 		)
 		if err == nil {
 			t.Fatal("checkpointIsolated succeeded on checkpoint error")
 		}
-		if !terminated {
-			t.Error("terminate was not called with the sandbox leaf gone; sentry would stay in unlimited cgroup")
-		}
-		if _, err := os.Stat(ckptDir); !os.IsNotExist(err) {
-			t.Errorf("checkpoint cgroup left behind: stat err = %v", err)
+		if terminated {
+			t.Error("terminate called for a sandbox that already exited")
 		}
 	})
 
-	t.Run("moves the sentry back into its sandbox leaf when terminate leaves it running", func(t *testing.T) {
+	t.Run("restores the limits when terminate leaves the sentry running", func(t *testing.T) {
 		f := newCkptFixture(t, "101")
-		ckptDir := checkpointCgroupDir(f.root, testActorUID)
 
 		err := checkpointIsolated(
 			context.Background(),
 			f.root, testActorUID, 0, f.actorDirs,
 			func(context.Context) error { return nil },
 			func() error {
-				// Non-empty ckptDir emulates a sentry still alive in the cgroup.
+				// The leaf still holds the sentry.
 				return errors.New("terminate boom")
 			},
 		)
 		if err != nil {
 			t.Fatalf("checkpointIsolated: %v", err)
 		}
-		if got := mustRead(t, filepath.Join(f.leaf, "cgroup.procs")); got != "101" {
-			t.Errorf("sandbox leaf cgroup.procs = %q, want the live sentry 101 back under its memory.max", got)
-		}
-		if _, err := os.Stat(ckptDir); !os.IsNotExist(err) {
-			t.Errorf("checkpoint cgroup left behind: stat err = %v", err)
-		}
+		f.wantLimits(t, "805306368", "max")
 	})
-}
-
-func TestRemoveStaleCheckpointCgroups(t *testing.T) {
-	root := t.TempDir()
-	stale := checkpointCgroupDir(root, testActorUID)
-	mustMkdir(t, stale)
-	busy := checkpointCgroupDir(root, "busy")
-	mustMkdir(t, busy)
-	// A non-empty directory stands in for a cgroup that still has processes:
-	// rmdir fails on both.
-	mustWrite(t, filepath.Join(busy, "cgroup.procs"), strconv.Itoa(42))
-	leaf := filepath.Join(root, ocispec.GVisorCgroupLeaf(testActorUID, ocispec.SandboxID))
-	mustMkdir(t, leaf)
-
-	removeStaleCheckpointCgroups(context.Background(), root)
-
-	if _, err := os.Stat(stale); !os.IsNotExist(err) {
-		t.Errorf("stale checkpoint cgroup not removed: stat err = %v", err)
-	}
-	if _, err := os.Stat(busy); err != nil {
-		t.Errorf("busy checkpoint cgroup removed: %v", err)
-	}
-	if _, err := os.Stat(leaf); err != nil {
-		t.Errorf("sandbox leaf removed: %v", err)
-	}
 }
 
 func newRestoreDir(t *testing.T) string {
@@ -615,25 +597,4 @@ func TestEvictPreservedRestoreDir(t *testing.T) {
 		case <-time.After(50 * time.Millisecond):
 		}
 	})
-}
-
-func TestIsolateCheckpointCacheLimitsTheCache(t *testing.T) {
-	f := newCkptFixture(t, "101")
-	// cgroupfs provides memory.high itself
-	dir := checkpointCgroupDir(f.root, testActorUID)
-	mustMkdir(t, dir)
-	mustWrite(t, filepath.Join(dir, "memory.high"), "max\n")
-	if _, err := isolateCheckpointCache(f.root, f.actorDirs, testActorUID, 64<<20); err != nil {
-		t.Fatalf("isolateCheckpointCache: %v", err)
-	}
-	if got := mustRead(t, filepath.Join(dir, "memory.high")); got != "67108864" {
-		t.Errorf("checkpoint memory.high = %q, want 67108864", got)
-	}
-	// a leftover cgroup reused without a limit drops the old one
-	if _, err := isolateCheckpointCache(f.root, f.actorDirs, testActorUID, 0); err != nil {
-		t.Fatalf("isolateCheckpointCache: %v", err)
-	}
-	if got := mustRead(t, filepath.Join(dir, "memory.high")); got != "max" {
-		t.Errorf("checkpoint memory.high = %q, want max", got)
-	}
 }

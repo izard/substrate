@@ -32,38 +32,34 @@ import (
 	"go.ate.dev/substrate/internal/ocispec"
 	"go.ate.dev/substrate/internal/proto/ateworkerpb"
 	"go.ate.dev/substrate/internal/snapshotcache"
-	"golang.org/x/sys/unix"
 )
 
-// During checkpoint, moving the sentry from <uid>-_sandbox into a sibling
-// <uid>-_ckpt cgroup (memory.max = "max", cpu.max copied from <uid>-_sandbox)
-// prevents newly written pages.img cache from evicting clean pages or
-// throttling the sentry under the actor's memory.high. Removing <uid>-_ckpt
-// after sandbox teardown reparents the cache to the worker scope for fast
-// local Resume, and dropActorCheckpointCacheAsync unlinks non-preserved files
-// in the restore dir or evicts preserved checkpoint page cache via
-// POSIX_FADV_DONTNEED once background restore page loading completes.
+// During checkpoint, the sentry's sandbox leaf gets memory.max = "max" and a
+// memory.high that leaves room for the checkpoint's page cache, so newly
+// written pages.img cache does not evict the sentry's clean pages, throttle it
+// under the actor's memory.high, or OOM-kill it under the actor's memory.max.
+// The sentry stays in its leaf, which keeps its cpu.max: moving it into another
+// cgroup would be a cgroup.procs write, which waits for an RCU grace period
+// while holding the host-wide cgroup_mutex, and on a node with many CPUs and
+// concurrent checkpoints that serializes them. Sandbox teardown removes the
+// leaf, which reparents the cache to the worker scope for fast local Resume,
+// and dropActorCheckpointCacheAsync unlinks non-preserved files in the restore
+// dir or evicts preserved checkpoint page cache via POSIX_FADV_DONTNEED once
+// background restore page loading completes.
 
-const (
-	// checkpointCgroupSuffix uses a leading underscore like _sandbox so it cannot
-	// collide with a DNS-label application container leaf (<uid>-<container>).
-	checkpointCgroupSuffix = "-_ckpt"
-)
-
+// checkpointCgroup is a sandbox leaf whose memory limits are lifted for a
+// checkpoint.
 type checkpointCgroup struct {
 	leaf string
-	dir  string
 	pid  int
+	// memMax and memHigh are the leaf's limits before the checkpoint, empty if
+	// the leaf does not have them.
+	memMax, memHigh string
 }
 
-func checkpointCgroupDir(root, actorUID string) string {
-	return filepath.Join(root, actorUID+checkpointCgroupSuffix)
-}
-
-// isolateCheckpointCache moves the actor's sentry from its sandbox leaf into a
-// sibling <uid>-_ckpt cgroup, preserving the sandbox leaf's cpu.max so checkpoint
-// serialization remains capped to the actor's CPU limit. cacheHigh, when set,
-// is the sibling's memory.high.
+// isolateCheckpointCache lifts the memory limits of the actor's sandbox leaf
+// for the checkpoint. cacheHigh, when set, is how much the leaf may grow
+// during the checkpoint before memory.high throttles it.
 func isolateCheckpointCache(root string, actorDirs *ateworkerpb.ActorDirs, actorUID string, cacheHigh int64) (*checkpointCgroup, error) {
 	pid, err := readSandboxPID(actorDirs)
 	if err != nil {
@@ -74,28 +70,46 @@ func isolateCheckpointCache(root string, actorDirs *ateworkerpb.ActorDirs, actor
 	if !cgroupHasPID(leaf, pid) {
 		return nil, fmt.Errorf("sandbox pid %d is not in cgroup %q", pid, leaf)
 	}
-	dir := checkpointCgroupDir(root, actorUID)
-	if err := os.Mkdir(dir, 0o755); err != nil && !errors.Is(err, fs.ErrExist) {
-		return nil, fmt.Errorf("while creating cgroup %q: %w", dir, err)
+	c := &checkpointCgroup{leaf: leaf, pid: pid}
+	if c.memMax, err = readLeafFile(leaf, "memory.max"); err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			// memory controller not delegated: no limits to lift
+			return c, nil
+		}
+		return nil, err
 	}
-	if cpuMax, err := os.ReadFile(filepath.Join(leaf, "cpu.max")); err == nil {
-		if err := os.WriteFile(filepath.Join(dir, "cpu.max"), cpuMax, 0o644); err != nil {
-			slog.Debug("Failed to copy cpu.max to checkpoint cgroup", slog.String("cgroup", dir), slog.Any("err", err))
+	if c.memHigh, err = readLeafFile(leaf, "memory.high"); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return nil, err
+	}
+	if c.memHigh != "" {
+		high := "max"
+		if cacheHigh > 0 {
+			current, err := readLeafFile(leaf, "memory.current")
+			if err != nil {
+				return nil, err
+			}
+			used, err := strconv.ParseInt(current, 10, 64)
+			if err != nil {
+				return nil, fmt.Errorf("while parsing memory.current %q of %q: %w", current, leaf, err)
+			}
+			high = strconv.FormatInt(used+cacheHigh, 10)
+		}
+		if err := writeExisting(filepath.Join(leaf, "memory.high"), high); err != nil {
+			return nil, fmt.Errorf("while lifting memory.high of %q: %w", leaf, err)
 		}
 	}
-	// written even when unset, so a leftover cgroup does not keep an old limit
-	high := "max"
-	if cacheHigh > 0 {
-		high = strconv.FormatInt(cacheHigh, 10)
-	}
-	if err := writeExisting(filepath.Join(dir, "memory.high"), high); err != nil && !errors.Is(err, fs.ErrNotExist) {
-		return nil, fmt.Errorf("while limiting cgroup %q: %w", dir, err)
-	}
-	c := &checkpointCgroup{leaf: leaf, dir: dir, pid: pid}
-	if err := movePID(dir, pid); err != nil {
-		return nil, errors.Join(err, c.remove())
+	if err := writeExisting(filepath.Join(leaf, "memory.max"), "max"); err != nil {
+		return nil, errors.Join(fmt.Errorf("while lifting memory.max of %q: %w", leaf, err), c.restore())
 	}
 	return c, nil
+}
+
+func readLeafFile(dir, name string) (string, error) {
+	b, err := os.ReadFile(filepath.Join(dir, name))
+	if err != nil {
+		return "", fmt.Errorf("while reading %s of %q: %w", name, dir, err)
+	}
+	return strings.TrimSpace(string(b)), nil
 }
 
 // writeExisting writes a cgroup interface file without creating it, so a node
@@ -130,49 +144,42 @@ func cgroupHasPID(dir string, pid int) bool {
 	return slices.Contains(strings.Fields(string(procs)), strconv.Itoa(pid))
 }
 
-// movePID is a var so tests can model cgroup2 PID migration on a temp dir.
-var movePID = writeCgroupPID
-
-func writeCgroupPID(dir string, pid int) error {
-	if err := os.WriteFile(filepath.Join(dir, "cgroup.procs"), []byte(strconv.Itoa(pid)), 0o644); err != nil {
-		return fmt.Errorf("while moving PID %d into cgroup %q: %w", pid, dir, err)
-	}
-	return nil
-}
-
-// restore moves the sentry back into its sandbox leaf on checkpoint failure. It
-// returns nil once the sentry has exited; any other failure leaves the sentry
-// alive in the checkpoint cgroup, so the caller must terminate it.
+// restore puts back the sandbox leaf's memory limits. It returns nil if the
+// leaf is gone, since the sentry exited with it; any other failure leaves the
+// sentry running without its limits, so the caller must terminate it.
 func (c *checkpointCgroup) restore() error {
 	if c == nil {
 		return nil
 	}
-	if !cgroupHasPID(c.dir, c.pid) {
-		return nil
+	var errs []error
+	if c.memHigh != "" {
+		errs = append(errs, writeExisting(filepath.Join(c.leaf, "memory.high"), c.memHigh))
 	}
-	err := movePID(c.leaf, c.pid)
-	if errors.Is(err, unix.ESRCH) {
+	if c.memMax != "" {
+		errs = append(errs, writeExisting(filepath.Join(c.leaf, "memory.max"), c.memMax))
+	}
+	err := errors.Join(errs...)
+	if err != nil && !cgroupExists(c.leaf) {
 		return nil
 	}
 	return err
 }
 
-// remove deletes the empty sibling cgroup, reparenting its page cache.
-func (c *checkpointCgroup) remove() error {
-	if c == nil {
-		return nil
-	}
-	if err := os.Remove(c.dir); err != nil && !errors.Is(err, fs.ErrNotExist) {
-		return fmt.Errorf("while removing cgroup %q: %w", c.dir, err)
-	}
-	return nil
+func cgroupExists(dir string) bool {
+	_, err := os.Stat(dir)
+	return !errors.Is(err, fs.ErrNotExist)
 }
 
-// checkpointIsolated isolates the sentry into a sibling cgroup, runs
-// checkpoint, and tears down the workload
-// before removing the sibling cgroup so its page cache reparents cleanly. If
-// checkpoint fails, it moves the sentry back into its sandbox leaf (or terminates
-// the workload if that rollback fails).
+// sentryRunning reports whether the sentry is still in its sandbox leaf.
+func (c *checkpointCgroup) sentryRunning() bool {
+	return c != nil && cgroupHasPID(c.leaf, c.pid)
+}
+
+// checkpointIsolated lifts the sandbox leaf's memory limits, runs checkpoint,
+// and tears down the workload, whose leaf removal keeps the checkpoint's page
+// cache. If checkpoint fails, it puts the limits back (or terminates the
+// workload if that fails). If teardown leaves the sentry running, it puts the
+// limits back too.
 func checkpointIsolated(
 	ctx context.Context,
 	cgroupRoot, actorUID string,
@@ -188,28 +195,21 @@ func checkpointIsolated(
 	}
 	terminateOnExit := true
 	defer func() {
-		if terminateOnExit {
-			_ = terminate()
+		if !terminateOnExit {
+			return
 		}
-		err := ckptCgroup.remove()
-		if err != nil {
-			// If terminate left the sentry alive, move it back to its sandbox leaf.
-			if rerr := ckptCgroup.restore(); rerr != nil {
-				slog.WarnContext(ctx, "Failed to move the sentry back into its sandbox leaf",
-					slog.String("actorUID", actorUID), slog.Any("err", rerr))
-			} else {
-				err = ckptCgroup.remove()
+		_ = terminate()
+		if ckptCgroup.sentryRunning() {
+			if err := ckptCgroup.restore(); err != nil {
+				slog.WarnContext(ctx, "Failed to restore the sandbox leaf's memory limits",
+					slog.String("actorUID", actorUID), slog.Any("err", err))
 			}
-		}
-		if err != nil {
-			slog.WarnContext(ctx, "Failed to remove the checkpoint cgroup",
-				slog.String("actorUID", actorUID), slog.Any("err", err))
 		}
 	}()
 
 	if err := checkpoint(ctx); err != nil {
 		if rerr := ckptCgroup.restore(); rerr != nil {
-			slog.WarnContext(ctx, "Failed to move the sentry back into its sandbox leaf; terminating workload",
+			slog.WarnContext(ctx, "Failed to restore the sandbox leaf's memory limits; terminating workload",
 				slog.String("actorUID", actorUID), slog.Any("err", rerr))
 		} else {
 			terminateOnExit = false
@@ -217,19 +217,6 @@ func checkpointIsolated(
 		return err
 	}
 	return nil
-}
-
-// removeStaleCheckpointCgroups removes empty *-_ckpt cgroups left behind on restart.
-func removeStaleCheckpointCgroups(ctx context.Context, root string) {
-	dirs, err := filepath.Glob(filepath.Join(root, "*"+checkpointCgroupSuffix))
-	if err != nil {
-		return
-	}
-	for _, dir := range dirs {
-		if err := os.Remove(dir); err != nil && !errors.Is(err, fs.ErrNotExist) {
-			slog.WarnContext(ctx, "Failed to remove a stale checkpoint cgroup", slog.String("cgroup", dir), slog.Any("err", err))
-		}
-	}
 }
 
 func isCheckpointDataFile(name string) bool {

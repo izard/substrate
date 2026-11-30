@@ -239,7 +239,6 @@ func do(ctx context.Context) error {
 	if err := cgroup.Delegate(ctx); err != nil {
 		return fmt.Errorf("while setting up cgroup delegation: %w", err)
 	}
-	removeStaleCheckpointCgroups(ctx, defaultCgroupRoot)
 
 	// Clean up any old socket.
 	sockPath := nodepath.WorkerSocketPath(*podUID)
@@ -971,7 +970,7 @@ func (s *AteWorkerService) CheckpointWorkload(ctx context.Context, req *ateworke
 			return nil, fmt.Errorf("while waiting to checkpoint: %w", ctx.Err())
 		}
 	}
-	// the sentry leaves its sandbox leaf for the checkpoint cgroup
+	// the sandbox leaf's memory limits are lifted for the checkpoint
 	var memoryLimit uint64
 	if hosted != nil {
 		memoryLimit = hosted.memory.Pause()
@@ -1414,14 +1413,7 @@ func (s *AteWorkerService) teardownContainers(ctx context.Context, actorUID stri
 func (s *AteWorkerService) killSandbox(ctx context.Context, actorUID string, containers []string) error {
 	// A hung delete can use up ctx, and the kills still need to run.
 	ctx = context.WithoutCancel(ctx)
-	// During a checkpoint the sentry sits in the checkpoint cgroup.
-	// checkpointIsolated removes that cgroup once it is empty.
-	ckptCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
-	defer cancel()
 	var errs []error
-	if err := cgroup.KillLeafUnder(ckptCtx, s.cgroupRoot, actorUID+checkpointCgroupSuffix); err != nil {
-		errs = append(errs, fmt.Errorf("while killing checkpoint cgroup: %w", err))
-	}
 	for _, name := range slices.Concat([]string{sandboxCgroupContainer}, containers) {
 		if err := s.removeContainerLeaf(ctx, actorUID, name); err != nil {
 			errs = append(errs, err)

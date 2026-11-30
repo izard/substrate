@@ -30,8 +30,8 @@ const (
 )
 
 // memoryReservedBytes is what the worker keeps from actors: its own process,
-// and the page cache of the checkpoints it lets write at once, which leaves
-// the actor's cgroup with its sentry (see isolateCheckpointCache).
+// and the page cache of the checkpoints it lets write at once, which can grow
+// past what their actors booked (see checkpointCacheLimit).
 const memoryReservedBytes = 32<<20 + checkpointWriteSlots*checkpointWriteHeadroom
 
 // unbookedMemory is the worker's reported memory capacity less what its
@@ -46,11 +46,12 @@ func (s *AteWorkerService) unbookedMemory(podLimit int64) int64 {
 	return unbooked
 }
 
-// checkpointCacheLimit returns the memory.high for the actor's checkpoint
-// cgroup, 0 for none, and what it borrowed for it.
+// checkpointCacheLimit returns how much the actor's sandbox leaf may grow
+// during its checkpoint before memory.high throttles it, 0 for no limit, and
+// what it borrowed for it.
 //
 // The checkpoint writes about as much as the sandbox holds through the page
-// cache, charged to the checkpoint cgroup. At the worker pod's memory limit
+// cache, charged to the sandbox leaf. At the worker pod's memory limit
 // that can OOM-kill the whole pod, so the cache may only grow into what the
 // actor booked and the sandbox left untouched, plus what it can borrow. When
 // the pod can lend all of it there is no limit: memory.high also shrinks the

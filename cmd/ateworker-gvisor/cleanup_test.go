@@ -148,10 +148,7 @@ func TestTeardownContainers(t *testing.T) {
 		// wantAppLeafRemoved is whether the app container's empty leaf is
 		// removed.
 		wantAppLeafRemoved bool
-		// wantCkptKilled is what the checkpoint cgroup's cgroup.kill holds
-		// afterwards.
-		wantCkptKilled string
-		wantErr        bool
+		wantErr            bool
 	}{{
 		name:         "deleted",
 		leaf:         map[string]string{"cgroup.kill": ""},
@@ -161,7 +158,6 @@ func TestTeardownContainers(t *testing.T) {
 		deleteErr:          errors.New("exit status 128"),
 		wantReleased:       true,
 		wantAppLeafRemoved: true,
-		wantCkptKilled:     "1",
 	}, {
 		// A missing cgroup.events fails the wait for the leaf to empty, as a
 		// sandbox that does not die would. The app leaf is still removed.
@@ -170,7 +166,6 @@ func TestTeardownContainers(t *testing.T) {
 		leaf:               map[string]string{"cgroup.kill": ""},
 		wantKilled:         "1",
 		wantAppLeafRemoved: true,
-		wantCkptKilled:     "1",
 		wantErr:            true,
 	}} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -186,13 +181,6 @@ func TestTeardownContainers(t *testing.T) {
 			if err := os.Mkdir(appLeaf, 0o755); err != nil {
 				t.Fatal(err)
 			}
-			// The checkpoint cgroup of a checkpoint in progress, which empties
-			// once killed.
-			ckpt := checkpointCgroupDir(s.cgroupRoot, testActor.UID)
-			if err := os.Mkdir(ckpt, 0o755); err != nil {
-				t.Fatal(err)
-			}
-			writeCgroupFiles(t, ckpt, map[string]string{"cgroup.kill": "", "cgroup.events": "populated 0\n"})
 			actorDirs := &ateworkerpb.ActorDirs{RootDir: t.TempDir(), OciBundleDir: t.TempDir()}
 			record := filepath.Join(runscStateDir(actorDirs), "app")
 			if err := os.MkdirAll(record, 0o700); err != nil {
@@ -213,9 +201,6 @@ func TestTeardownContainers(t *testing.T) {
 			}
 			if _, err := os.Stat(appLeaf); os.IsNotExist(err) != tc.wantAppLeafRemoved {
 				t.Errorf("app leaf stat error = %v, want removed %t", err, tc.wantAppLeafRemoved)
-			}
-			if got, err := os.ReadFile(filepath.Join(ckpt, "cgroup.kill")); err != nil || string(got) != tc.wantCkptKilled {
-				t.Errorf("checkpoint cgroup.kill = %q, %v; want %q", got, err, tc.wantCkptKilled)
 			}
 		})
 	}
